@@ -53,10 +53,10 @@ jobs:
 
       - name: Set up Rust nightly
         run: |
-          rustup toolchain install nightly --profile minimal -c rustc cargo
+          rustup toolchain install nightly --profile minimal
           rustup default nightly
           rustup target add ${{ matrix.target }}
-
+      
       - name: Clone upstream source
         run: git clone --depth 1 --branch "${VERSION}" https://github.com/microsoft/edit.git upstream
 
