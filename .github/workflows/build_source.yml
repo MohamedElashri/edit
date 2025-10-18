@@ -1,8 +1,8 @@
-name: Build Edit from Source (Linux + macOS)
+name: Daily Build Edit from Source
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '0 0 * * *'   # Run daily at 00:00 UTC
   workflow_dispatch:
 
 jobs:
@@ -18,20 +18,19 @@ jobs:
           latest_tag=$(curl -s https://api.github.com/repos/microsoft/edit/releases/latest | jq -r .tag_name)
           echo "latest_tag=$latest_tag" >> $GITHUB_OUTPUT
 
-      - name: Checkout our repo
+      - name: Checkout our repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Compare with existing tags
+      - name: Check if already built
         id: compare
         run: |
-          latest="${{ steps.fetch.outputs.latest_tag }}"
-          if git rev-parse "refs/tags/$latest" >/dev/null 2>&1; then
+          if git rev-parse "refs/tags/${{ steps.fetch.outputs.latest_tag }}" >/dev/null 2>&1; then
             echo "is_new=false" >> $GITHUB_OUTPUT
           else
-            echo "is_new=true"  >> $GITHUB_OUTPUT
-            echo "new_version=$latest" >> $GITHUB_OUTPUT
+            echo "is_new=true" >> $GITHUB_OUTPUT
+            echo "new_version=${{ steps.fetch.outputs.latest_tag }}" >> $GITHUB_OUTPUT
           fi
 
   build-linux:
@@ -44,59 +43,50 @@ jobs:
     env:
       VERSION: ${{ needs.check-release.outputs.new_version }}
     steps:
-      - name: Install dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y rustc cargo libicu-dev jq
-          # For aarch64 cross-compilation
+          sudo apt-get install -y libicu-dev
           if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
             sudo apt-get install -y gcc-aarch64-linux-gnu
           fi
 
-      - name: Clone source
-        run: git clone --depth 1 --branch "${VERSION}" https://github.com/microsoft/edit.git upstream
-
-      - name: Set up Rust toolchain
-        working-directory: upstream
+      - name: Set up Rust nightly
         run: |
-          rustup default stable
+          rustup toolchain install nightly --profile minimal -c rustc cargo
+          rustup default nightly
           rustup target add ${{ matrix.target }}
 
-      - name: Build binary
+      - name: Clone upstream source
+        run: git clone --depth 1 --branch "${VERSION}" https://github.com/microsoft/edit.git upstream
+
+      - name: Build binary with nightly
         working-directory: upstream
         env:
           EDIT_CFG_ICUUC_SONAME: libicuuc.so
           EDIT_CFG_ICUI18N_SONAME: libicui18n.so
         run: |
-          # Detect Rust version to choose config
-          rust_version=$(rustc --version | grep -oE '[0-9]+\.[0-9]+')
-          if awk -v ver="$rust_version" 'BEGIN { exit (ver+0 <= 1.90 ? 0 : 1) }'; then
-            config=".cargo/release.toml"
-          else
-            config=".cargo/release-nightly.toml"
-          fi
-          cargo build --config "$config" --release --target ${{ matrix.target }}
+          cargo +nightly build --config=.cargo/release-nightly.toml --release --target ${{ matrix.target }}
 
-      - name: Package binary
+      - name: Package with clean filename (no "unknown")
         run: |
           version="${VERSION#v}"
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-gnu)   arch="x86_64" ;;
             aarch64-unknown-linux-gnu)  arch="aarch64" ;;
           esac
-          cp "upstream/target/${{ matrix.target }}/release/edit" "edit-${version}-${arch}-linux-gnu"
-          chmod +x "edit-${version}-${arch}-linux-gnu"
+          clean_name="edit-${version}-${arch}-linux-gnu"
+          cp "upstream/target/${{ matrix.target }}/release/edit" "$clean_name"
+          chmod +x "$clean_name"
 
-      - name: Build .deb package
-        run: |
-          version="${VERSION#v}"
-          case "${{ matrix.target }}" in
-            x86_64-unknown-linux-gnu)   deb_arch="amd64" ;;
-            aarch64-unknown-linux-gnu)  deb_arch="arm64" ;;
-          esac
+          # Prepare for .deb
           mkdir -p stage/bin
-          cp "edit-${version}-${arch}-linux-gnu" stage/bin/edit
+          cp "$clean_name" stage/bin/edit
+
+          # Build .deb
           sudo gem install --no-document fpm
+          deb_arch=${arch/x86_64/amd64}
+          deb_arch=${deb_arch/aarch64/arm64}
           fpm -s dir -t deb \
               -n edit \
               -v "$version" \
@@ -105,14 +95,13 @@ jobs:
               --maintainer "automated@github.actions" \
               -C stage \
               bin/edit
-          mv edit_*.deb "edit-${version}-${deb_arch}.deb"
+          mv edit_*.deb "edit-${version}-$deb_arch.deb"
 
-      - name: Generate checksums
-        run: |
-          sha256sum "edit-${VERSION#v}-${arch}-linux-gnu" > "edit-${VERSION#v}-${arch}-linux-gnu.sha256"
-          sha256sum "edit-${version}-${deb_arch}.deb" > "edit-${version}-${deb_arch}.deb.sha256"
+          # Checksums
+          sha256sum "$clean_name" > "$clean_name.sha256"
+          sha256sum "edit-${version}-$deb_arch.deb" > "edit-${version}-$deb_arch.deb.sha256"
 
-      - name: Upload artifacts
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.target }}
@@ -128,38 +117,32 @@ jobs:
     env:
       VERSION: ${{ needs.check-release.outputs.new_version }}
     steps:
-      - name: Install Rust
+      - name: Set up Rust nightly
         run: |
-          rustup default stable
+          rustup toolchain install nightly --profile minimal -c rustc cargo
+          rustup default nightly
           rustup target add aarch64-apple-darwin
 
-      - name: Clone source
+      - name: Clone upstream source
         run: git clone --depth 1 --branch "${VERSION}" https://github.com/microsoft/edit.git upstream
 
-      - name: Build binary
+      - name: Build macOS binary
         working-directory: upstream
         env:
           EDIT_CFG_ICU_CPP_EXPORTS: "true"
         run: |
-          rust_version=$(rustc --version | grep -oE '[0-9]+\.[0-9]+')
-          if awk -v ver="$rust_version" 'BEGIN { exit (ver+0 <= 1.90 ? 0 : 1) }'; then
-            config=".cargo/release.toml"
-          else
-            config=".cargo/release-nightly.toml"
-          fi
-          cargo build --config "$config" --release --target aarch64-apple-darwin
+          cargo +nightly build --config=.cargo/release-nightly.toml --release --target aarch64-apple-darwin
 
-      - name: Package binary
+      - name: Package macOS binary
         run: |
           version="${VERSION#v}"
-          cp "upstream/target/aarch64-apple-darwin/release/edit" "edit-${version}-macos-arm64"
-          chmod +x "edit-${version}-macos-arm64"
+          binary_name="edit-${version}-macos-arm64"
+          cp "upstream/target/aarch64-apple-darwin/release/edit" "$binary_name"
+          chmod +x "$binary_name"
 
-      - name: Generate checksum
-        run: |
-          shasum -a 256 "edit-${version}-macos-arm64" > "edit-${version}-macos-arm64.sha256"
+          shasum -a 256 "$binary_name" > "$binary_name.sha256"
 
-      - name: Upload artifacts
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
@@ -179,12 +162,12 @@ jobs:
         with:
           path: all-artifacts
 
-      - name: Flatten and collect
+      - name: Flatten artifacts into release directory
         run: |
           mkdir -p release-assets
           find all-artifacts -type f -exec mv {} release-assets/ \;
 
-      - name: Create Git tag
+      - name: Create and push Git tag
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
