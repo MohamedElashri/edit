@@ -43,54 +43,87 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
     env:
-      VERSION: ${{ needs.check-release.outputs.new_version }}
+      RELEASE_VERSION: ${{ needs.check-release.outputs.new_version }}  # e.g. v1.2.1
     steps:
+      - name: Get release assets and find Linux binary
+        id: find-asset
+        run: |
+          tag="${RELEASE_VERSION}"
+          arch="${{ matrix.arch }}"
+          # Fetch release by tag
+          release_info=$(curl -s https://api.github.com/repos/microsoft/edit/releases/tags/$tag)
+          # Find asset matching *-{arch}-linux-gnu.tar.zst
+          asset=$(echo "$release_info" | jq -r ".assets[] | select(.name | endswith(\"-${arch}-linux-gnu.tar.zst\")) | .name" | head -n1)
+          if [ -z "$asset" ]; then
+            echo "No Linux asset found for $arch in release $tag"
+            echo "skip=true" >> $GITHUB_OUTPUT
+          else
+            echo "asset_name=$asset" >> $GITHUB_OUTPUT
+            # Extract embedded version from filename: edit-1.2.0-... → 1.2.0
+            embedded_version=$(echo "$asset" | sed -n 's/^edit-\([0-9.]*\)-.*/\1/p')
+            echo "embedded_version=$embedded_version" >> $GITHUB_OUTPUT
+            echo "skip=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Skip if no Linux asset
+        if: steps.find-asset.outputs.skip == 'true'
+        run: echo "Skipping Linux build for ${{ matrix.arch }}"
+        continue-on-error: true
+
       - name: Install dependencies
+        if: steps.find-asset.outputs.skip != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y ruby-dev build-essential zstd jq
           sudo gem install --no-document fpm
 
       - name: Download and extract Edit
+        if: steps.find-asset.outputs.skip != 'true'
         run: |
-          version="${VERSION#v}"
-          url="https://github.com/microsoft/edit/releases/download/${VERSION}/edit-${version}-${{ matrix.arch }}-linux-gnu.tar.zst"
+          tag="${RELEASE_VERSION}"
+          asset="${{ steps.find-asset.outputs.asset_name }}"
+          url="https://github.com/microsoft/edit/releases/download/${tag}/${asset}"
           curl -L -o edit.tar.zst "$url"
           mkdir -p stage/bin
           tar --use-compress-program=unzstd -xf edit.tar.zst
           mv edit stage/bin/
           chmod +x stage/bin/edit
 
-      - name: Build .deb
+      - name: Build .deb (use release tag version for package version)
+        if: steps.find-asset.outputs.skip != 'true'
         run: |
           case "${{ matrix.arch }}" in
             x86_64) deb_arch=amd64 ;;
             aarch64) deb_arch=arm64 ;;
           esac
+          # Use the *release tag* version (e.g. 1.2.1), not embedded binary version
+          pkg_version="${RELEASE_VERSION#v}"
           fpm -s dir -t deb \
               -n edit \
-              -v "${VERSION#v}" \
+              -v "$pkg_version" \
               --architecture "$deb_arch" \
               --description "Microsoft Edit CLI editor" \
               --maintainer "automated@github.actions" \
               -C stage \
               bin/edit
-          mv edit_*.deb edit-${VERSION#v}-$deb_arch.deb
+          mv edit_*.deb edit-${pkg_version}-$deb_arch.deb
 
       - name: Generate SHA256 hash
+        if: steps.find-asset.outputs.skip != 'true'
         run: |
           for file in edit-*.deb; do
             sha256sum "$file" > "$file.sha256"
           done
 
       - name: Upload .deb artifacts
+        if: steps.find-asset.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: edit-debs-${{ matrix.arch }}
           path: |
             edit-*.deb
             *.sha256
-
+            
   build-macos:
     needs: check-release
     if: needs.check-release.outputs.is_new == 'true'
